@@ -6,6 +6,7 @@ use pithos_lib::archive::{
     CdcConfig, Chunking, EntryKind, EntryMetadata, GrantReplacement, OpenOptions, PayloadCipher,
     Piece, PieceEncoder, ProcessingOptions, WriteOptions, compose,
 };
+use pithos_lib::crypto::PrivateKey;
 use pithos_lib::error::{DeserializationError, PithosError};
 use pithos_lib::source::{ArchiveSource, MemorySource, SourceError};
 
@@ -607,6 +608,41 @@ fn replaced_grants_move_a_file_key_to_a_new_reader() {
         )
         .unwrap();
     check_replaced_grants(writer.finish().unwrap(), "data", &data);
+}
+
+#[test]
+fn hybrid_piece_grants_survive_the_record_and_grant_replacement() {
+    let reader = PrivateKey::generate_hybrid();
+    let data = content(10, 2500);
+    let processing = ProcessingOptions::new(true, 3).unwrap();
+    let mut encoder = PieceEncoder::new(1, vec![reader.public_key()], processing).unwrap();
+    let mut stored = Vec::new();
+    for block in data.chunks(BLOCK) {
+        stored.extend(encoder.push(block).unwrap());
+    }
+    let piece = encoder.finish().unwrap();
+    // Only records with a hybrid grant use record version 3.
+    assert_eq!(piece.to_bytes()[8], 3);
+    assert_eq!(encode(1, &data).1.to_bytes()[8], 2);
+    let bytes = assemble(&[(stored, piece)]);
+    let archive = open(bytes.clone(), AccessKeys::new().with_key(reader));
+    let mut output = Vec::new();
+    archive.copy_to("object", &mut output).unwrap();
+    assert_eq!(output, data);
+
+    let next = PrivateKey::generate_hybrid();
+    let directory = &bytes[archive.view().directory_range().start as usize..];
+    let view = archive.view();
+    let plan = view.replace_grants(directory, vec![next.public_key()]);
+    let plan = plan.unwrap();
+    let range = plan.copy_range();
+    let mut replaced = plan.header().to_vec();
+    replaced.extend_from_slice(&bytes[range.start as usize..range.end as usize]);
+    replaced.extend_from_slice(plan.directory());
+    let mut output = Vec::new();
+    let archive = open(replaced, AccessKeys::new().with_key(next));
+    archive.copy_to("object", &mut output).unwrap();
+    assert_eq!(output, data);
 }
 
 #[test]

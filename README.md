@@ -37,11 +37,36 @@ For the complete command workflow, including extracting entries, see the [CLI gu
 ## What it provides
 
 - Encrypted archive entries with recipient-key access control and per-block integrity verification.
+- Optional post-quantum key exchange for recipients, combining X25519 with ML-KEM-768.
 - Fixed 4 MiB blocks by default or optional content-defined chunking, optional compression, and indexed reads of complete entries or byte ranges.
 - Local filesystem operations that avoid symlink traversal and refuse to overwrite existing extracted files.
 - RO-Crate directory and ZIP conversion, plus Crypt4GH export for readable entries.
 
 The filesystem operations are Linux-only and require destination filesystem support for `O_TMPFILE` and `linkat(AT_EMPTY_PATH)`. Core archive reading and writing do not require Linux filesystem access at run time. The crates still build only on Linux, even with default features off. The Linux filesystem modules and the Unix file source are always compiled.
+
+## Post-quantum key exchange
+
+Archive content is encrypted with symmetric keys. Each recipient receives these keys in a grant, and by default the grant key comes from an X25519 key exchange. A future quantum computer that breaks X25519 could then open the grants of archives recorded today.
+
+Hybrid keys protect grants against this. A hybrid key pair holds an X25519 key and an ML-KEM-768 key ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)). For each grant to a hybrid recipient, the writer encapsulates a fresh ML-KEM-768 secret and derives the grant key with HKDF-SHA256 from both the ML-KEM-768 secret and the X25519 secret. An attacker must break both to recover the file keys. This is the same hybrid approach that TLS and OpenSSH use.
+
+Create a hybrid key pair with the CLI and use its files like any other key files:
+
+```bash
+pithos --output keys keypair --prefix owner --post-quantum
+pithos --secret-key keys/owner.sec.pem --public-keys keys/owner.pub.pem --output research.pith create input
+```
+
+In Rust, `PrivateKey::generate_hybrid` creates a hybrid key, and `PublicKey::is_hybrid` tells whether grants to a recipient are hybrid. One archive can mix hybrid and X25519-only recipients. A hybrid key file holds the X25519 PEM block followed by a standard PKCS#8 or SubjectPublicKeyInfo block for ML-KEM-768. The X25519 block alone is the classic key with the same recipient identity.
+
+Compatibility and limits:
+
+- Hybrid grants are part of format 1.1 as recipient data tag `02` ([spec Section 5.3](spec/PITHOS_1.1.0_draft.md#53-convergent-encryption)). Archives without a hybrid grant are unchanged. Earlier Pithos releases, up to 0.8.1, reject archives that contain a hybrid grant.
+- Each hybrid grant adds 1088 bytes to the archive directory.
+- Only the recipient can open a hybrid grant. A sender key cannot read back hybrid grants it wrote for other recipients, so add your own hybrid public key as a recipient when you need access.
+- Opening an archive with only the X25519 part of a hybrid key fails when a hybrid grant is addressed to that key.
+- Appends to version 1.0 archives cannot add hybrid recipients.
+- Crypt4GH export uses only the X25519 part of a recipient key, because Crypt4GH has no post-quantum key exchange.
 
 ## Crates
 
@@ -67,6 +92,7 @@ Format 1.1 keeps every 1.0 structure and encoding. This version reads 1.0 and 1.
 - A file's block list can be sealed in independent pieces, each with its own key. Pieces can be joined later without opening a key.
 - An encrypted block can use a random key instead of its content-derived key. Such blocks are never deduplicated.
 - An encrypted block payload can use AES-256-GCM instead of ChaCha20-Poly1305.
+- A recipient grant can be a hybrid grant that adds ML-KEM-768 to the X25519 key exchange.
 
 Breaking changes in the 0.8 API:
 

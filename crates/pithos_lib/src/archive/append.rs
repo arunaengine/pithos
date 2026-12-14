@@ -64,7 +64,10 @@ impl AppendOptions {
     pub(crate) fn recipients_with_access_key(&self) -> Vec<PublicKey> {
         let access_public = self.access_key.public_key();
         let mut recipients = self.recipients.clone();
-        if !recipients.contains(&access_public) {
+        if !recipients
+            .iter()
+            .any(|recipient| recipient.as_bytes() == access_public.as_bytes())
+        {
             recipients.push(access_public);
         }
         recipients

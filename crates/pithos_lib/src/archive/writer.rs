@@ -395,7 +395,7 @@ impl WriteOptions {
             let mut unique_recipients = HashSet::with_capacity(recipients.len());
             if recipients
                 .iter()
-                .any(|recipient| !unique_recipients.insert(recipient))
+                .any(|recipient| !unique_recipients.insert(recipient.as_bytes()))
             {
                 return Err(PithosError::DuplicateRecipientKey);
             }
@@ -528,6 +528,7 @@ trait WriterRuntime {
         recipient_data: &mut RecipientData,
         shared_key: crate::crypto::SharedSecret,
         nonce: [u8; 12],
+        ciphertext: Option<crate::crypto::MlKemCiphertext>,
     ) -> Result<(), PithosError>;
 }
 
@@ -573,8 +574,9 @@ impl WriterRuntime for ProductionRuntime {
         recipient_data: &mut RecipientData,
         shared_key: crate::crypto::SharedSecret,
         nonce: [u8; 12],
+        ciphertext: Option<crate::crypto::MlKemCiphertext>,
     ) -> Result<(), PithosError> {
-        recipient_data.encrypt_with_secret_and_nonce(shared_key, nonce)
+        recipient_data.encrypt_with_secret_and_nonce(shared_key, nonce, ciphertext)
     }
 }
 
@@ -745,7 +747,10 @@ pub struct ArchiveWriter<W: Write> {
 
 enum ArchiveWriterMode {
     Base,
-    Encrypted { sender: StaticSecret },
+    Encrypted {
+        sender: StaticSecret,
+        recipients: Vec<PublicKey>,
+    },
 }
 
 impl ArchiveWriterMode {
@@ -774,15 +779,19 @@ impl<W: Write> ArchiveWriter<W> {
             WriteMode::Base => (ArchiveWriterMode::Base, IndexMap::new()),
             WriteMode::Encrypted { sender, recipients } => {
                 let sender = sender.into_dalek_static_secret();
-                let recipients = recipients
-                    .into_iter()
+                let keys = recipients
+                    .iter()
+                    .copied()
                     .map(PublicKey::into_dalek_public_key)
                     .collect::<Vec<_>>();
                 let encryption = IndexMap::from_iter([(
                     LegacyPublicKey::from(&sender).to_bytes(),
-                    EncryptionSection::new(&recipients),
+                    EncryptionSection::new(&keys),
                 )]);
-                (ArchiveWriterMode::Encrypted { sender }, encryption)
+                (
+                    ArchiveWriterMode::Encrypted { sender, recipients },
+                    encryption,
+                )
             }
         };
         let directory = Directory::new(None, DirectoryEntries::new(), encryption);
@@ -821,9 +830,14 @@ impl<W: Write> ArchiveWriter<W> {
         WriteOptions::new(sender.duplicate(), recipients.clone())
             .with_chunking(chunking)
             .validate()?;
+        if snapshot.version() != FormatVersion::V1_1 && recipients.iter().any(PublicKey::is_hybrid)
+        {
+            return Err(PithosError::UnsupportedHybridGrant);
+        }
         let sender = sender.into_dalek_static_secret();
-        let recipients = recipients
-            .into_iter()
+        let keys = recipients
+            .iter()
+            .copied()
             .map(PublicKey::into_dalek_public_key)
             .collect::<Vec<_>>();
         let parent = snapshot.terminal_directory();
@@ -831,11 +845,11 @@ impl<W: Write> ArchiveWriter<W> {
         let files = DirectoryEntries::with_maximum_id(maximum_id.map_or(0, |id| id.0));
         let encryption = IndexMap::from_iter([(
             LegacyPublicKey::from(&sender).to_bytes(),
-            EncryptionSection::new(&recipients),
+            EncryptionSection::new(&keys),
         )]);
         let directory = Directory::new(Some((parent.start(), parent.len())), files, encryption);
         Ok(Self {
-            mode: ArchiveWriterMode::Encrypted { sender },
+            mode: ArchiveWriterMode::Encrypted { sender, recipients },
             version: snapshot.version(),
             chunking,
             sink: CountingSink {
@@ -1420,7 +1434,7 @@ impl<W: Write> ArchiveWriter<W> {
                 .flat_map(|section| section.recipients.values())
                 .map(|recipient| match &recipient.recipient_data {
                     RecipientData::Decrypted(records) => records.len(),
-                    RecipientData::Encrypted(_) => 0,
+                    RecipientData::Encrypted(_) | RecipientData::Hybrid(..) => 0,
                 })
                 .sum(),
         }
@@ -1509,25 +1523,32 @@ impl<W: Write> ArchiveWriter<W> {
     }
 
     fn seal_recipient_lists(&mut self) -> Result<(), PithosError> {
-        let ArchiveWriterMode::Encrypted { sender } = &self.mode else {
+        let ArchiveWriterMode::Encrypted { sender, recipients } = &self.mode else {
             return Ok(());
         };
         let sender_public = LegacyPublicKey::from(sender).to_bytes();
         let Some(section) = self.directory.encryption.get_mut(&sender_public) else {
             return Ok(());
         };
-        for (recipient_key, recipient) in &mut section.recipients {
-            let shared = crate::crypto::derive_shared(sender.as_bytes(), recipient_key)?;
+        // The section holds the same keys in the same order, so the nonces keep their order.
+        for key in recipients {
+            let Some(recipient) = section.recipients.get_mut(key.as_bytes()) else {
+                continue;
+            };
             let nonce = self.runtime.recipient_list_nonce()?;
-            let shared_key = crate::crypto::grant_wrapping_key(
+            let (shared_key, ciphertext) = crate::crypto::seal_grant_key(
                 self.version,
-                shared,
+                sender.as_bytes(),
                 &sender_public,
-                recipient_key,
+                key,
                 &nonce,
-            );
-            self.runtime
-                .seal_recipient_list(&mut recipient.recipient_data, shared_key, nonce)?;
+            )?;
+            self.runtime.seal_recipient_list(
+                &mut recipient.recipient_data,
+                shared_key,
+                nonce,
+                ciphertext,
+            )?;
         }
         Ok(())
     }
@@ -1746,9 +1767,10 @@ mod tests {
             recipient_data: &mut RecipientData,
             shared_key: crate::crypto::SharedSecret,
             nonce: [u8; 12],
+            ciphertext: Option<crate::crypto::MlKemCiphertext>,
         ) -> Result<(), PithosError> {
             self.operation(RuntimeOperation::RecipientListSealing)?;
-            recipient_data.encrypt_with_secret_and_nonce(shared_key, nonce)
+            recipient_data.encrypt_with_secret_and_nonce(shared_key, nonce, ciphertext)
         }
     }
 

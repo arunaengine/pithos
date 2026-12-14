@@ -75,6 +75,9 @@ Version 1.1 differs from version 1.0 only in these points:
 5. An encrypted block payload may use AES-256-GCM instead of ChaCha20-Poly1305
    (ProcessingFlags bit 5, Sections 4.2.3 and 5.3). Block lists, pieces and
    recipient grants keep ChaCha20-Poly1305.
+6. A recipient grant may be a hybrid grant, which adds an ML-KEM-768 key
+   encapsulation to the X25519 shared secret (RecipientData tag `02`, Sections
+   4.5.3 and 5.3).
 
 Readers MUST support both versions. Writers MUST create new archives as version
 1.1. An append MUST follow the version of the archive it extends, so appending
@@ -765,7 +768,7 @@ followed by this RecipientSection body:
 
 | Field | Bytes stored in the file |
 | --- | --- |
-| `recipient_data` | Tag `00` and byte vector, or tag `01` and vector of ULEB128 `file_id` plus `file_key[32]` tuples |
+| `recipient_data` | Tag `00` and byte vector, tag `01` and vector of ULEB128 `file_id` plus `file_key[32]` tuples, or tag `02`, `ml_kem_ciphertext[1088]` and byte vector |
 
 Recipient public keys are exactly 32 bytes. Readers MUST reject a duplicate
 recipient key within an EncryptionSection.
@@ -776,8 +779,9 @@ RecipientData stores either encrypted recipient data or a decrypted file-key lis
 
 ```rust
 pub enum RecipientData {
-    Encrypted(Vec<u8>),             // nonce || ciphertext || tag
-    Decrypted(Vec<(u64, [u8; 32])>) // File ID and file key
+    Encrypted(Vec<u8>),              // nonce || ciphertext || tag
+    Decrypted(Vec<(u64, [u8; 32])>), // File ID and file key
+    Hybrid([u8; 1088], Vec<u8>),     // ML-KEM-768 ciphertext, nonce || ciphertext || tag
 }
 ```
 
@@ -787,6 +791,7 @@ pub enum RecipientData {
 | --- | --- | --- |
 | `00` | `Encrypted` | Vector of bytes |
 | `01` | `Decrypted` | Vector of tuples, each ULEB128 `file_id` followed by `file_key[32]` |
+| `02` | `Hybrid` | `ml_kem_ciphertext[1088]`, then vector of bytes |
 
 Readers MUST reject unknown tags. A decrypted recipient-data list is a ULEB128
 count followed by that many ULEB128 `file_id` and `file_key[32]` pairs. A
@@ -795,6 +800,13 @@ reject a conflicting duplicate file ID and file key. In version 1.1 the
 `file_id` field may also hold a piece key ID; its `file_key` is then that
 piece's key. Access to a file sealed in pieces therefore needs one record
 for each of its piece key IDs.
+
+Tag `02` is valid only in version 1.1 archives; readers MUST reject it in a
+version 1.0 archive. Its fixed 1088 bytes are the ML-KEM-768 ciphertext of the
+grant, and its byte vector holds the decrypted recipient-data list, sealed as
+for tag `00` but with the hybrid wrapping key (Section 5.3). The recipient public
+key of a hybrid record is the X25519 part of the recipient's hybrid key. The
+ML-KEM-768 encapsulation key is not stored in the archive.
 
 ## 5. Content Processing
 
@@ -869,7 +881,8 @@ until its required transforms, size, and hash have all been verified.
 Encryption is optional. An implementation that supports encryption MUST use
 X25519, SHAKE256, and ChaCha20-Poly1305 as specified here. Version 1.1 adds
 HKDF-SHA256 for recipient grants, BLAKE3 key derivation and, for blocks that set
-ProcessingFlags bit 5, AES-256-GCM.
+ProcessingFlags bit 5, AES-256-GCM. Hybrid recipient grants in version 1.1
+also use ML-KEM-768 as specified in FIPS 203.
 
 All encryption keys are 32 bytes. ChaCha20-Poly1305 and AES-256-GCM each use a
 12-byte nonce and produce a 16-byte authentication tag. Every encrypted value is stored as
@@ -928,6 +941,19 @@ grant nonce. Grants with different nonces have different keys; a repeated nonce
 for the same key pair repeats the key (Section 7).
 Implementations MUST reject non-contributory X25519 public keys.
 
+**Hybrid grants.** In version 1.1 a recipient may hold a hybrid key: an X25519
+key pair and an ML-KEM-768 key pair. The recipient record key is its X25519
+public key. For each hybrid grant the writer runs ML-KEM-768 encapsulation with
+fresh randomness against the recipient's encapsulation key. This gives a
+1088-byte ciphertext, stored in the record (RecipientData tag `02`), and a
+32-byte ML-KEM shared secret. The wrapping key is the 32-byte HKDF-SHA256 output
+with the record's 12-byte nonce as salt, the ML-KEM shared secret followed by the
+X25519 shared secret as the 64 bytes of input key material, and info
+`pithos 1.1 hybrid recipient grant` (33 ASCII bytes) followed by the sender
+public key, the recipient public key and the ML-KEM-768 ciphertext. The
+recipient recovers the ML-KEM shared secret by decapsulating the stored
+ciphertext with its decapsulation key.
+
 An implementation MUST generate every nonce independently and uniformly at
 random with a cryptographically secure random number generator and MUST NOT
 deliberately reuse a nonce under the same key. It MUST authenticate and decrypt
@@ -937,10 +963,13 @@ derived from it.
 **Grant authentication.** A recipient record is addressed to a reader's private
 key when its recipient public key is that key's public key. When that public key
 is also the sender public key of an EncryptionSection, every record in that
-section is addressed to it as well (sender-key recovery). A reader MUST try
-every encrypted record addressed to one of its keys. If any of them fails
-authentication, the reader MUST fail the open, even when another record grants
-the same or other keys. A key for which no record exists only makes the content
+section is addressed to it as well (sender-key recovery). A hybrid record is an
+exception: only its recipient can decapsulate it, so it is addressed only to its
+recipient key. A reader MUST try every encrypted record addressed to one of its
+keys. If any of them fails authentication, the reader MUST fail the open, even
+when another record grants the same or other keys. A reader MUST also fail the
+open when a hybrid record is addressed to one of its keys and it lacks that
+key's ML-KEM-768 decapsulation key. A key for which no record exists only makes the content
 it would unlock unavailable (Section 8.2).
 
 **Nonce scope of block payloads.** A ChaCha20-Poly1305 payload uses the block key
@@ -1063,7 +1092,18 @@ salt, so a repeated grant nonce for the same sender and recipient key pair
 repeats both the derived key and the AEAD nonce. Each key pair therefore still
 has one nonce-collision scope across all archives that use it. A fresh sender
 key for each archive or piece keeps that scope small. Appends to version 1.0
-archives keep the version 1.0 construction. The plaintext-derived Directory block hash exposes
+archives keep the version 1.0 construction. A hybrid grant also mixes in a fresh
+ML-KEM-768 shared secret, so a repeated nonce does not repeat its wrapping key.
+
+A hybrid grant (Section 5.3) keeps its file keys confidential unless both X25519
+and ML-KEM-768 are broken. A recorded archive therefore stays protected against
+a later quantum computer that breaks X25519. Hybrid grants add no
+authentication: anyone who can change the archive can still add or replace
+grants. The record tag shows that a recipient key is hybrid, and each hybrid
+grant adds 1088 bytes to the Directory. Block payloads, block lists and pieces
+use 256-bit symmetric keys, which known quantum attacks do not break.
+
+The plaintext-derived Directory block hash exposes
 block equality, and equal plaintext also derives the same convergent block key.
 
 Unique-key blocks (Section 5.3) hide one thing: whether two stored blocks have
@@ -1188,7 +1228,7 @@ The format reserves space for future extensions:
 - Relationship IDs 10 through 999, for future standard relationships
 - Custom relationship types starting at 1000
 - BlockDataState tags `03` through `ff`
-- BlockLocation and RecipientData tags `02` through `ff`
+- BlockLocation tags `02` through `ff` and RecipientData tags `03` through `ff`
 
 Custom relationship types are valid as defined in Section 4.4.4. Readers of this
 version MUST reject every other value listed here (Sections 3.1 and 8.2).
@@ -1221,6 +1261,7 @@ Version 1.1 uses these ASCII strings, without a terminator:
 - `pithos 1.1 block identity`: block identity subkey (Section 5.2)
 - `pithos 1.1 aes-256-gcm payload`: AES-256-GCM payload key (Section 5.3)
 - `pithos 1.1 recipient grant`: HKDF info prefix of a grant key (Section 5.3)
+- `pithos 1.1 hybrid recipient grant`: HKDF info prefix of a hybrid grant key (Section 5.3)
 
 ### 10.4 Default Values
 
@@ -1628,6 +1669,7 @@ byte and then refreshing the CRC.
 | Content transforms and hashes | 5.2, 5.3, 5.4 | PV-ZSTD-HELLO, PV-ZSTD-TEXT, PV-RECIPIENT-WRAP-01, PV-RECIPIENT-WRAP-11, PV-UNIQUE-KEY-HELLO, PV-AES-GCM-HELLO | Decode/decrypt to stated output |
 | Ciphers and key modes | 5.2, 5.3 | PV-UNIQUE-KEY-HELLO, PV-AES-GCM-HELLO; *case:* both ciphers in one archive and in one file, where a reused descriptor keeps its cipher across files and appends; *case:* unique keys with AES-256-GCM, with and without compression, where every repeated block is stored again | Read every file and range as written |
 | Version 1.1 pieces and grants | 1.3, 4.4.2, 5.3, 8.2 | CV-PIECES-HELLO-766, PV-RECIPIENT-WRAP-11; *case:* tag `02` in a version 1.0 archive; *case:* a reader granted only some of a file's piece keys | Valid archive; content readable only with every piece key; reject tag `02` in version 1.0; a partly granted file is unavailable |
+| Hybrid grants | 1.3, 4.5.3, 5.3 | *case:* a hybrid grant read with the hybrid key, with its X25519 key alone, and through sender-key recovery; *case:* tag `02` in a version 1.0 archive; *case:* an append with a hybrid recipient to a version 1.0 archive | The hybrid key reads the content; the X25519 key alone fails the open; sender-key recovery skips the record; reject tag `02` in version 1.0; the append fails before writing any bytes |
 | Version 1.0 compatibility | 1.3, 5.3 | CV-BASE-EMPTY-146, CV-LOCAL-HELLO-279, PV-RECIPIENT-WRAP-01; *case:* an append and a reader grant on a version 1.0 archive keep header `0x0100` and the version 1.0 grant construction | Readable under the version 1.0 rules; under the version 1.1 rules the same grants fail authentication and the open fails, and the reverse |
 | Grant authentication | 5.3, 7, 8.2 | *case:* one changed ciphertext byte in a grant addressed to the reader, while an older grant still gives access, for a recipient key and for a sender key through sender-key recovery; *case:* a reader with no grant | The open fails for an addressed grant that fails authentication; with no grant the open succeeds, the content is unavailable, and reads fail without output |
 | Pithos 0.7 archives (optional) | Appendix C | *case:* archives written by Pithos 0.7.0 and 0.7.3, each with one append; *case:* one changed path byte in a Directory; *case:* an append or grant to such an archive | Content, permissions and symlink targets read back; the changed Directory fails its checksum; the append and the grant fail before writing |

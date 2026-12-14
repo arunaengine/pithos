@@ -8,9 +8,9 @@ use pithos_lib::archive::{
     EntryKind, EntryMetadata, OpenLimits, OpenOptions, PayloadCipher, Piece, PieceEncoder,
     ProcessingOptions, WriteOptions, compose,
 };
-use pithos_lib::crypto::CryptoError;
+use pithos_lib::crypto::{CryptoError, PrivateKey};
 use pithos_lib::error::{DeserializationError, PithosError};
-use pithos_lib::fs::{append_files, grant_readers};
+use pithos_lib::fs::{FsError, append_files, grant_readers};
 use pithos_lib::source::MemorySource;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -501,6 +501,70 @@ fn version_1_0_archives_keep_the_1_0_grant_rules() {
 }
 
 /// A grant addressed to the reader that fails authentication fails the open.
+#[test]
+fn hybrid_grants_need_the_ml_kem_key_and_version_1_1() {
+    let reader = PrivateKey::generate_hybrid();
+    let sender = PrivateKey::generate();
+    let options = WriteOptions::new(sender.duplicate(), vec![reader.public_key()]);
+    let mut writer = ArchiveWriter::create(Vec::new(), options).unwrap();
+    writer
+        .add_file(
+            ArchivePath::new("data").unwrap(),
+            EntryMetadata::new(0, 0, 0o644),
+            encrypted(0),
+            None,
+            Cursor::new(b"hybrid payload"),
+        )
+        .unwrap();
+    let bytes = writer.finish().unwrap();
+    let open_with = |key: PrivateKey| {
+        let keys = AccessKeys::new().with_key(key);
+        Archive::open(
+            MemorySource::new(bytes.clone()),
+            OpenOptions::default().with_access_keys(keys),
+        )
+    };
+    assert_eq!(
+        read(&open_with(reader.duplicate()).unwrap(), "data"),
+        b"hybrid payload"
+    );
+
+    // The X25519 block alone is addressed by the grant but cannot open it.
+    let pem = reader.to_private_pem_bytes().unwrap();
+    let split = std::str::from_utf8(&pem)
+        .unwrap()
+        .rfind("-----BEGIN")
+        .unwrap();
+    let classic = PrivateKey::from_private_pem_bytes(&pem[..split]).unwrap();
+    assert!(matches!(
+        open_with(classic),
+        Err(PithosError::MissingMlKemKey)
+    ));
+    // Sender-key recovery cannot decapsulate, so the sender alone has no access.
+    assert!(!available(&open_with(sender).unwrap(), "data"));
+
+    let mut legacy = bytes.clone();
+    set_version(&mut legacy, 0);
+    assert!(matches!(
+        Archive::open(MemorySource::new(legacy), OpenOptions::default()),
+        Err(PithosError::UnsupportedHybridGrant)
+    ));
+    let temporary = tempfile::tempdir().unwrap();
+    let mut base = plain_archive("base.txt", b"base payload");
+    set_version(&mut base, 0);
+    let path = write_temporary(temporary.path(), "legacy.pith", &base);
+    let source = write_temporary(temporary.path(), "appended.txt", b"appended payload");
+    let options = AppendOptions::new(private_key("sender"), vec![reader.public_key()]);
+    assert!(matches!(
+        append_files(&path, options, &[source]),
+        Err(FsError::Core {
+            source: PithosError::UnsupportedHybridGrant,
+            ..
+        })
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), base);
+}
+
 fn assert_grant_rejected(bytes: &[u8], reader: &str) {
     let result = Archive::open(
         MemorySource::new(bytes.to_vec()),

@@ -9,7 +9,7 @@ use crate::archive::path_validation::validate_entry;
 use crate::archive::types::{ArchivePath, Processing};
 use crate::archive::writer::{BlockKeyMode, CdcConfig, Chunking, EntryMetadata, ProcessingOptions};
 use crate::block;
-use crate::crypto::{self, FileKey, PublicKey};
+use crate::crypto::{self, FileKey, ML_KEM_CIPHERTEXT_LEN, MlKemCiphertext, PublicKey};
 use crate::error::PithosError;
 use crate::format::block::{BlockIndexEntry, BlockLocation, ProcessingFlags};
 use crate::format::directory::{Directory, DirectoryEntries, encode_complete_directory};
@@ -28,8 +28,9 @@ use x25519_dalek::{PublicKey as DalekPublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 const PIECE_MAGIC: &[u8; 8] = b"PITHPIEC";
-/// Version 2 adds the optional content tree; version 1 records still decode.
-const PIECE_RECORD_VERSION: u8 = 2;
+/// Version 2 adds the optional content tree and version 3 hybrid grants; older records still
+/// decode. A record without a hybrid grant is still written as version 2.
+const PIECE_RECORD_VERSION: u8 = 3;
 const BLOCK_MARKER_LEN: u64 = 4;
 
 /// Location and size of one encoded block inside its piece.
@@ -53,7 +54,8 @@ pub struct Piece {
     pub(crate) blocks: Vec<PieceBlock>,
     pub(crate) sealed_list: Vec<u8>,
     pub(crate) sender: [u8; 32],
-    pub(crate) grants: Vec<([u8; 32], Vec<u8>)>,
+    /// Recipient key, ML-KEM-768 ciphertext of a hybrid grant, and sealed recipient list.
+    pub(crate) grants: Vec<([u8; 32], Option<MlKemCiphertext>, Vec<u8>)>,
     pub(crate) content: Option<ContentTree>,
 }
 
@@ -69,7 +71,7 @@ pub struct Piece {
 /// unless [`PieceEncoder::with_content_hash`] turns them on.
 pub struct PieceEncoder {
     key_id: u64,
-    recipients: Vec<[u8; 32]>,
+    recipients: Vec<PublicKey>,
     flags: ProcessingFlags,
     entries: Zeroizing<Vec<BlockDataEntry>>,
     blocks: Vec<PieceBlock>,
@@ -289,15 +291,16 @@ impl PieceEncoder {
         let mut grants = Vec::with_capacity(self.recipients.len());
         for recipient in &self.recipients {
             let nonce = crypto::random_nonce();
-            let key = crypto::grant_wrapping_key(
+            let (key, ciphertext) = crypto::seal_grant_key(
                 FormatVersion::V1_1,
-                crypto::derive_shared(sender.as_bytes(), recipient)?,
+                sender.as_bytes(),
                 &sender_public,
                 recipient,
                 &nonce,
-            );
+            )?;
             grants.push((
-                *recipient,
+                *recipient.as_bytes(),
+                ciphertext,
                 crypto::wrap_recipient_list_with_nonce(&key, &records, nonce)?,
             ));
         }
@@ -334,7 +337,11 @@ impl Piece {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(PIECE_MAGIC);
-        bytes.push(PIECE_RECORD_VERSION);
+        let hybrid = self
+            .grants
+            .iter()
+            .any(|(_, ciphertext, _)| ciphertext.is_some());
+        bytes.push(if hybrid { PIECE_RECORD_VERSION } else { 2 });
         for value in [
             self.key_id,
             self.original_size,
@@ -354,8 +361,16 @@ impl Piece {
         bytes.extend_from_slice(&self.sealed_list);
         bytes.extend_from_slice(&self.sender);
         write_uleb(&mut bytes, self.grants.len() as u64);
-        for (recipient, wrapped) in &self.grants {
+        for (recipient, ciphertext, wrapped) in &self.grants {
             bytes.extend_from_slice(recipient);
+            match ciphertext {
+                Some(ciphertext) => {
+                    bytes.push(1);
+                    bytes.extend_from_slice(&ciphertext[..]);
+                }
+                None if hybrid => bytes.push(0),
+                None => {}
+            }
             write_uleb(&mut bytes, wrapped.len() as u64);
             bytes.extend_from_slice(wrapped);
         }
@@ -422,8 +437,20 @@ impl Piece {
         for _ in 0..grant_count {
             let recipient = read_array(&mut reader)?;
             crypto::validate_x25519_public_key(&recipient)?;
+            let ciphertext = match version {
+                1 | 2 => None,
+                _ => match read_vec(&mut reader, 1)?[0] {
+                    0 => None,
+                    1 => Some(Box::new(
+                        read_vec(&mut reader, ML_KEM_CIPHERTEXT_LEN)?
+                            .try_into()
+                            .map_err(|_| PithosError::InvalidPieceRecord)?,
+                    )),
+                    _ => return Err(PithosError::InvalidPieceRecord),
+                },
+            };
             let len = read_count(&mut reader, 1)?;
-            grants.push((recipient, read_vec(&mut reader, len)?));
+            grants.push((recipient, ciphertext, read_vec(&mut reader, len)?));
         }
         let content = match version {
             1 => None,
@@ -525,16 +552,12 @@ fn read_count(reader: &mut Cursor<&[u8]>, item_len: u64) -> Result<usize, Pithos
     usize::try_from(count).map_err(|_| PithosError::InvalidPieceRecord)
 }
 
-/// The raw keys of `recipients`. A key given twice is rejected.
-pub(crate) fn distinct_keys(recipients: Vec<PublicKey>) -> Result<Vec<[u8; 32]>, PithosError> {
-    let recipients = recipients
-        .into_iter()
-        .map(|recipient| recipient.into_dalek_public_key().to_bytes())
-        .collect::<Vec<_>>();
+/// The `recipients`, each with a distinct X25519 key. A key given twice is rejected.
+pub(crate) fn distinct_keys(recipients: Vec<PublicKey>) -> Result<Vec<PublicKey>, PithosError> {
     let mut unique = HashSet::with_capacity(recipients.len());
     if recipients
         .iter()
-        .any(|recipient| !unique.insert(*recipient))
+        .any(|recipient| !unique.insert(*recipient.as_bytes()))
     {
         return Err(PithosError::DuplicateRecipientKey);
     }
@@ -658,8 +681,11 @@ pub fn compose(
         let recipients = piece
             .grants
             .iter()
-            .map(|(recipient, wrapped)| {
-                let data = RecipientData::Encrypted(wrapped.clone());
+            .map(|(recipient, ciphertext, wrapped)| {
+                let data = match ciphertext {
+                    Some(ciphertext) => RecipientData::Hybrid(ciphertext.clone(), wrapped.clone()),
+                    None => RecipientData::Encrypted(wrapped.clone()),
+                };
                 (
                     *recipient,
                     RecipientSection {

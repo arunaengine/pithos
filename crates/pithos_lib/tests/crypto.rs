@@ -82,3 +82,28 @@ fn raw_keys_match_their_pem_documents() {
     assert_eq!(private.public_key(), public);
     assert_eq!(format!("{private:?}"), "PrivateKey([REDACTED])");
 }
+
+#[test]
+fn hybrid_keys_round_trip_as_an_x25519_block_and_an_ml_kem_block() {
+    let private = PrivateKey::generate_hybrid();
+    let public = private.public_key();
+    assert!(private.is_hybrid() && public.is_hybrid());
+    let private_pem = private.to_private_pem_bytes().unwrap();
+    assert_eq!(
+        parse_private_pem(&private_pem).unwrap().public_key(),
+        public
+    );
+    let public_pem = public.to_public_pem_bytes().unwrap();
+    assert_eq!(parse_public_pem(&public_pem).unwrap(), public);
+
+    // The first block alone is the X25519 key, with the same archive identity.
+    let split = std::str::from_utf8(&public_pem)
+        .unwrap()
+        .rfind("-----BEGIN")
+        .unwrap();
+    let classic = parse_public_pem(&public_pem[..split]).unwrap();
+    assert!(!classic.is_hybrid());
+    assert_eq!(classic.as_bytes(), public.as_bytes());
+    let swapped = [&public_pem[split..], &public_pem[..split]].concat();
+    assert!(parse_public_pem(&swapped).is_err());
+}

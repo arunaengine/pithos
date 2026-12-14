@@ -11,6 +11,7 @@ use super::validation::{DescriptorList, IndexLimits, segment_from_parts};
 use super::view::ArchiveView;
 use crate::error::PithosError;
 use crate::format::directory::Directory;
+use crate::format::encryption::RecipientData;
 use crate::format::file_entry::{BlockDataState, FileType};
 use crate::format::header::{FileHeader, FormatVersion};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -364,6 +365,11 @@ fn complete_open(
     for DecodedDirectory { directory, .. } in &raw {
         for (sender, section) in &directory.encryption {
             for (recipient, recipient_section) in &section.recipients {
+                if version != FormatVersion::V1_1
+                    && matches!(recipient_section.recipient_data, RecipientData::Hybrid(..))
+                {
+                    return Err(PithosError::UnsupportedHybridGrant);
+                }
                 let pair = (*sender, *recipient);
                 // Pithos 0.7 appends reused the writer key, so one pair may hold several grants.
                 if version != FormatVersion::V0_7

@@ -19,6 +19,12 @@ mkdir -p keys restored
 pithos --output keys keypair --prefix owner
 ```
 
+Add `--post-quantum` for a hybrid key pair. Its key files hold an X25519 block followed by an ML-KEM-768 block, and grants to it use both key exchanges. Use these files like any other key file. Reading a hybrid grant needs the complete private key file, and appending with a hybrid recipient needs a version 1.1 archive.
+
+```bash
+pithos --output keys keypair --prefix owner --post-quantum
+```
+
 Create a plain base archive for a file or directory without keys. Base output is local, uncompressed, and unencrypted:
 
 ```bash

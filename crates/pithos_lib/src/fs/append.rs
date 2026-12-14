@@ -359,7 +359,7 @@ fn fresh_wrapping_sender(snapshot: &AppendSnapshot, options: &AppendOptions) -> 
     loop {
         let sender = PrivateKey::generate();
         let sender_public = sender.public_key();
-        if sender_public != access_public
+        if sender_public.as_bytes() != access_public.as_bytes()
             && !snapshot.sender_pair_is_occupied(
                 sender_public.into_dalek_public_key().to_bytes(),
                 &recipients,
