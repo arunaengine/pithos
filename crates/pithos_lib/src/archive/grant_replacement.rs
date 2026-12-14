@@ -137,23 +137,26 @@ impl ArchiveView {
 /// Seals `list` for every recipient under one fresh sender key.
 fn grant(
     list: &[u8],
-    recipients: &[[u8; 32]],
+    recipients: &[PublicKey],
 ) -> Result<IndexMap<[u8; 32], EncryptionSection>, PithosError> {
     let sender = StaticSecret::random();
     let sender_public = DalekPublicKey::from(&sender).to_bytes();
     let mut sections = IndexMap::with_capacity(recipients.len());
     for recipient in recipients {
         let nonce = crypto::random_nonce();
-        let key = crypto::grant_wrapping_key(
+        let (key, ciphertext) = crypto::seal_grant_key(
             FormatVersion::V1_1,
-            crypto::derive_shared(sender.as_bytes(), recipient)?,
+            sender.as_bytes(),
             &sender_public,
             recipient,
             &nonce,
-        );
+        )?;
         let wrapped = crypto::wrap_recipient_list_with_nonce(&key, list, nonce)?;
-        let recipient_data = RecipientData::Encrypted(wrapped);
-        sections.insert(*recipient, RecipientSection { recipient_data });
+        let recipient_data = match ciphertext {
+            Some(ciphertext) => RecipientData::Hybrid(ciphertext, wrapped),
+            None => RecipientData::Encrypted(wrapped),
+        };
+        sections.insert(*recipient.as_bytes(), RecipientSection { recipient_data });
     }
     let section = EncryptionSection {
         recipients: sections,

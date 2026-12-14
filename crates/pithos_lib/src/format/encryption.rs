@@ -1,4 +1,4 @@
-use crate::crypto::{self, SharedSecret};
+use crate::crypto::{self, ML_KEM_CIPHERTEXT_LEN, MlKemCiphertext, SharedSecret};
 use crate::error::PithosError;
 use crate::format::error::SerializationError;
 use crate::format::limits::{DeserializationError, DeserializationLimits};
@@ -51,6 +51,8 @@ pub(crate) type RecipientKeyList = Zeroizing<Vec<(u64, [u8; 32])>>;
 pub(crate) enum RecipientData {
     Encrypted(Vec<u8>),
     Decrypted(RecipientKeyList),
+    /// A version 1.1 hybrid grant: the ML-KEM-768 ciphertext, then the sealed list.
+    Hybrid(MlKemCiphertext, Vec<u8>),
 }
 
 impl std::fmt::Debug for RecipientData {
@@ -64,18 +66,24 @@ impl std::fmt::Debug for RecipientData {
                 .debug_tuple("Decrypted")
                 .field(&format_args!("{} file keys [REDACTED]", entries.len()))
                 .finish(),
+            Self::Hybrid(_, bytes) => formatter
+                .debug_tuple("Hybrid")
+                .field(&format_args!("{} bytes", bytes.len()))
+                .finish(),
         }
     }
 }
 
 impl RecipientData {
+    /// Seals a decrypted list. With an ML-KEM-768 ciphertext the result is a hybrid grant.
     pub(crate) fn encrypt_with_secret_and_nonce(
         &mut self,
         shared_key: SharedSecret,
         nonce: [u8; 12],
+        ciphertext: Option<MlKemCiphertext>,
     ) -> Result<(), PithosError> {
         match &self {
-            RecipientData::Encrypted(_) => {
+            RecipientData::Encrypted(_) | RecipientData::Hybrid(..) => {
                 return Err(PithosError::InvalidRecipientDataState(
                     "Recipient data already encrypted".to_string(),
                 ));
@@ -85,7 +93,10 @@ impl RecipientData {
                 encode_decrypted_recipient_list(entries, &mut *data_bytes)?;
                 let encrypted_data =
                     crypto::wrap_recipient_list_with_nonce(&shared_key, &data_bytes, nonce)?;
-                *self = RecipientData::Encrypted(encrypted_data)
+                *self = match ciphertext {
+                    Some(ciphertext) => RecipientData::Hybrid(ciphertext, encrypted_data),
+                    None => RecipientData::Encrypted(encrypted_data),
+                }
             }
         };
         Ok(())
@@ -106,6 +117,12 @@ fn encode_recipient_data<W: Write>(
             writer.write_all(&[1])?;
             encode_decrypted_recipient_list(entries, writer)?;
         }
+        RecipientData::Hybrid(ciphertext, bytes) => {
+            writer.write_all(&[2])?;
+            writer.write_all(&ciphertext[..])?;
+            write_len_prefix(writer, bytes.len())?;
+            writer.write_all(bytes)?;
+        }
     }
     Ok(())
 }
@@ -117,23 +134,38 @@ fn decode_recipient_data<R: Read>(
     let mut tag = [0];
     reader.read_exact(&mut tag)?;
     match tag[0] {
-        0 => {
-            let len = bounded_len(
-                reader.read_varint::<u64>()?,
-                limits.max_opaque_bytes,
-                "encrypted recipient data",
-            )?;
-            let mut bytes = Vec::new();
-            reserve(&mut bytes, len, "encrypted recipient data")?;
-            bytes.resize(len, 0);
-            reader.read_exact(&mut bytes)?;
-            Ok(RecipientData::Encrypted(bytes))
-        }
+        0 => Ok(RecipientData::Encrypted(decode_sealed_list(
+            reader, limits,
+        )?)),
         1 => Ok(RecipientData::Decrypted(
             decode_decrypted_recipient_list_reader(reader, limits)?,
         )),
+        2 => {
+            let mut ciphertext = Box::new([0; ML_KEM_CIPHERTEXT_LEN]);
+            reader.read_exact(&mut ciphertext[..])?;
+            Ok(RecipientData::Hybrid(
+                ciphertext,
+                decode_sealed_list(reader, limits)?,
+            ))
+        }
         value => Err(DeserializationError::InvalidEnumValue(value)),
     }
+}
+
+fn decode_sealed_list<R: Read>(
+    reader: &mut R,
+    limits: &DeserializationLimits,
+) -> Result<Vec<u8>, DeserializationError> {
+    let len = bounded_len(
+        reader.read_varint::<u64>()?,
+        limits.max_opaque_bytes,
+        "encrypted recipient data",
+    )?;
+    let mut bytes = Vec::new();
+    reserve(&mut bytes, len, "encrypted recipient data")?;
+    bytes.resize(len, 0);
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 pub(crate) fn encode_encryption_section<W: Write>(
@@ -278,5 +310,30 @@ mod tests {
             decode_decrypted_recipient_list(&claimed, &limits),
             Err(DeserializationError::InvalidLength)
         ));
+    }
+
+    #[test]
+    fn hybrid_grants_use_tag_2_with_the_ml_kem_ciphertext_first() {
+        let recipient = *crypto::PrivateKey::generate().public_key().as_bytes();
+        let data = RecipientData::Hybrid(Box::new([7; ML_KEM_CIPHERTEXT_LEN]), vec![9; 40]);
+        let section = EncryptionSection {
+            recipients: IndexMap::from([(
+                recipient,
+                RecipientSection {
+                    recipient_data: data,
+                },
+            )]),
+        };
+        let mut bytes = Vec::new();
+        encode_encryption_section(&section, &mut bytes).unwrap();
+        assert_eq!(bytes[33], 2);
+        assert_eq!(
+            bytes[34..34 + ML_KEM_CIPHERTEXT_LEN],
+            [7; ML_KEM_CIPHERTEXT_LEN]
+        );
+        assert_eq!(bytes[34 + ML_KEM_CIPHERTEXT_LEN], 40);
+        let limits = DeserializationLimits::default();
+        let decoded = decode_encryption_section(&mut bytes.as_slice(), &limits).unwrap();
+        assert_eq!(decoded, section);
     }
 }

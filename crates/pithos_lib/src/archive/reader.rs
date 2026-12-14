@@ -730,6 +730,28 @@ pub(super) fn resolve_recipients(
                         )?;
                         &decrypted
                     }
+                    // Only the recipient can decapsulate, so sender-key recovery skips these.
+                    RecipientData::Hybrid(_, _) if grant_recipient != &recipient => continue,
+                    RecipientData::Hybrid(ciphertext, bytes) => {
+                        let kem = key
+                            .decapsulate(ciphertext)
+                            .ok_or(PithosError::MissingMlKemKey)?;
+                        let nonce = crypto::sealed_nonce(bytes)?;
+                        let shared = crypto::hybrid_wrapping_key(
+                            &shared,
+                            &kem,
+                            sender,
+                            grant_recipient,
+                            ciphertext,
+                            &nonce,
+                        );
+                        let plaintext = crypto::unwrap_recipient_list(&shared, bytes)?;
+                        decrypted = crate::format::encryption::decode_decrypted_recipient_list(
+                            &plaintext,
+                            &decoded_limits,
+                        )?;
+                        &decrypted
+                    }
                     // A plaintext list is read in place, so its keys are not copied.
                     RecipientData::Decrypted(entries) => entries,
                 };

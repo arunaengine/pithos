@@ -105,6 +105,10 @@ pub enum PithosError {
     ReservedProcessingBits(u8),
     #[error("processing flags {0:#04x} require format version 1.1")]
     UnsupportedProcessingFlags(u8),
+    #[error("hybrid recipient grants require format version 1.1")]
+    UnsupportedHybridGrant,
+    #[error("a hybrid grant needs the recipient's ML-KEM-768 private key")]
+    MissingMlKemKey,
     #[error("processing flags {0:#04x} require encryption")]
     ProcessingRequiresEncryption(u8),
     #[error("conflicting relationship definition for id {0}")]
