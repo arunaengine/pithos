@@ -3,6 +3,7 @@
 //! The byte formats deliberately remain in the established protocol: every sealed value is
 //! `nonce || ciphertext || tag` and always uses empty associated data. Version 1.1 derives
 //! recipient grant keys with HKDF and adds unique block keys and AES-256-GCM block payloads.
+//! Hybrid keys add ML-KEM-768 to the X25519 grant key exchange.
 
 use crate::format::header::FormatVersion;
 use aes_gcm::Aes256Gcm;
@@ -15,11 +16,13 @@ use chacha20poly1305::{
 };
 use digest::{ExtendableOutput, Update, XofReader};
 use hkdf::Hkdf;
+use ml_kem::ml_kem_768::{Ciphertext, DecapsulationKey, EncapsulationKey};
+use ml_kem::{Decapsulate, Encapsulate, KeyExport};
 use pkcs8::der::EncodePem;
 use pkcs8::der::pem::PemLabel;
 use pkcs8::{
-    Document, LineEnding, ObjectIdentifier, PrivateKeyInfoRef, SecretDocument,
-    SubjectPublicKeyInfoRef, der,
+    DecodePrivateKey, DecodePublicKey, Document, EncodePrivateKey, EncodePublicKey, LineEnding,
+    ObjectIdentifier, PrivateKeyInfoRef, SecretDocument, SubjectPublicKeyInfoRef, der,
 };
 use sha2::Sha256;
 use std::fmt;
@@ -34,6 +37,10 @@ const X25519_PKCS8_DER_HEADER: [u8; 16] = [
 const X25519_PUBLIC_KEY_DER_HEADER: [u8; 12] = [
     0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x6E, 0x03, 0x21, 0x00,
 ];
+const ML_KEM_PUBLIC_KEY_LEN: usize = 1184;
+/// Length of the ML-KEM-768 ciphertext stored in every hybrid grant.
+pub(crate) const ML_KEM_CIPHERTEXT_LEN: usize = 1088;
+pub(crate) type MlKemCiphertext = Box<[u8; ML_KEM_CIPHERTEXT_LEN]>;
 
 #[derive(Debug, Error)]
 pub enum CryptoError {
@@ -55,12 +62,14 @@ pub enum CryptoError {
     AuthenticationFailed,
 }
 
-/// An owned X25519 private key. Its debug representation and errors never include bytes.
-pub struct PrivateKey([u8; 32]);
+/// An owned X25519 private key. A hybrid key also holds an ML-KEM-768 key, which recovers
+/// post-quantum grants. Its debug representation and errors never include bytes.
+pub struct PrivateKey([u8; 32], Option<Box<DecapsulationKey>>);
 
-/// An X25519 public key suitable for a Pithos recipient or sender identity.
+/// An X25519 public key suitable for a Pithos recipient or sender identity. A hybrid key also
+/// holds an ML-KEM-768 encapsulation key, and grants to it are post-quantum.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PublicKey([u8; 32]);
+pub struct PublicKey([u8; 32], Option<[u8; ML_KEM_PUBLIC_KEY_LEN]>);
 
 macro_rules! secret_role {
     ($name:ident) => {
@@ -108,27 +117,47 @@ secret_role!(SharedSecret);
 
 impl PrivateKey {
     pub fn generate() -> Self {
-        Self(StaticSecret::random().to_bytes())
+        Self(StaticSecret::random().to_bytes(), None)
+    }
+
+    /// Generates a hybrid key: an X25519 key with an ML-KEM-768 key for post-quantum grants.
+    pub fn generate_hybrid() -> Self {
+        Self(
+            StaticSecret::random().to_bytes(),
+            Some(Box::new(DecapsulationKey::generate())),
+        )
+    }
+
+    /// Whether this key also holds an ML-KEM-768 key.
+    pub fn is_hybrid(&self) -> bool {
+        self.1.is_some()
     }
 
     /// Takes 32 raw X25519 private key bytes. Consumes and wipes the supplied container.
     /// The returned key wipes its bytes on drop. Callers must wipe other copies.
     pub fn from_raw(bytes: Zeroizing<[u8; 32]>) -> Self {
-        Self(*bytes)
+        Self(*bytes, None)
     }
 
     /// Duplicate a secret only when a distinct owner is required by an API boundary.
     pub fn duplicate(&self) -> Self {
-        Self(self.0)
+        Self(self.0, self.1.clone())
     }
 
     pub fn public_key(&self) -> PublicKey {
-        PublicKey(DalekPublicKey::from(&StaticSecret::from(self.0)).to_bytes())
+        PublicKey(
+            DalekPublicKey::from(&StaticSecret::from(self.0)).to_bytes(),
+            self.1
+                .as_ref()
+                .map(|key| key.encapsulation_key().to_bytes().into()),
+        )
     }
 
+    /// Reads an X25519 PKCS#8 block, optionally followed by an ML-KEM-768 PKCS#8 block.
     pub fn from_private_pem_bytes(pem: &[u8]) -> Result<Self, CryptoError> {
         // `SecretDocument` owns the decoded DER; no ordinary String retains private PEM bytes.
         let pem = std::str::from_utf8(pem).map_err(|_| CryptoError::InvalidKeyDocument)?;
+        let (pem, ml_kem) = split_pem(pem)?;
         let (label, document) =
             SecretDocument::from_pem(pem).map_err(|_| CryptoError::InvalidKeyDocument)?;
         PrivateKeyInfoRef::validate_pem_label(label)
@@ -137,11 +166,17 @@ impl PrivateKey {
         if bytes.len() != 48 || bytes[..16] != X25519_PKCS8_DER_HEADER {
             return Err(CryptoError::InvalidPrivateKey);
         }
-        let mut secret = Self([0; 32]);
+        let mut secret = Self([0; 32], None);
         secret.0.copy_from_slice(&bytes[16..]);
+        if let Some(ml_kem) = ml_kem {
+            let key = DecapsulationKey::from_pkcs8_pem(ml_kem)
+                .map_err(|_| CryptoError::InvalidPrivateKey)?;
+            secret.1 = Some(Box::new(key));
+        }
         Ok(secret)
     }
 
+    /// Writes the X25519 PKCS#8 block, followed by the ML-KEM-768 block of a hybrid key.
     pub fn to_private_pem_bytes(&self) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
         let mut private_key = Zeroizing::new([0u8; 34]);
         private_key[0] = 0x04;
@@ -159,10 +194,32 @@ impl PrivateKey {
         };
         let document =
             SecretDocument::encode_msg(&info).map_err(|_| CryptoError::KeyDocumentEncoding)?;
-        document
+        let x25519 = document
             .to_pem(PrivateKeyInfoRef::PEM_LABEL, LineEnding::LF)
-            .map(|pem| Zeroizing::new(pem.as_bytes().to_vec()))
-            .map_err(|_| CryptoError::KeyDocumentEncoding)
+            .map_err(|_| CryptoError::KeyDocumentEncoding)?;
+        let ml_kem = match &self.1 {
+            Some(key) => key
+                .to_pkcs8_pem(LineEnding::LF)
+                .map_err(|_| CryptoError::KeyDocumentEncoding)?,
+            None => Zeroizing::new(String::new()),
+        };
+        // An exact capacity keeps the key text from moving to a new buffer while written.
+        let mut pem = Zeroizing::new(Vec::with_capacity(x25519.len() + ml_kem.len()));
+        pem.extend_from_slice(x25519.as_bytes());
+        pem.extend_from_slice(ml_kem.as_bytes());
+        Ok(pem)
+    }
+
+    /// The ML-KEM-768 secret of a hybrid grant addressed to this key, if it is a hybrid key.
+    pub(crate) fn decapsulate(
+        &self,
+        ciphertext: &[u8; ML_KEM_CIPHERTEXT_LEN],
+    ) -> Option<SharedSecret> {
+        let key = self.1.as_ref()?;
+        let mut secret = key.decapsulate(&Ciphertext::from(*ciphertext));
+        let shared = SharedSecret(secret.into());
+        secret.zeroize();
+        Some(shared)
     }
 
     pub(crate) fn as_dalek_static_secret(&self) -> StaticSecret {
@@ -175,7 +232,7 @@ impl PrivateKey {
 
     #[cfg(test)]
     pub(crate) fn from_dalek_static_secret(key: &StaticSecret) -> Self {
-        Self(key.to_bytes())
+        Self(key.to_bytes(), None)
     }
 }
 
@@ -197,16 +254,24 @@ impl PublicKey {
     /// Accepts 32 raw X25519 public key bytes that pass the same checks as a PEM public key.
     pub fn from_raw(bytes: [u8; 32]) -> Result<Self, CryptoError> {
         validate_x25519_public_key(&bytes)?;
-        Ok(Self(bytes))
+        Ok(Self(bytes, None))
     }
 
-    /// The 32 raw X25519 public key bytes.
+    /// The 32 raw X25519 public key bytes. They identify the key in an archive, also for a
+    /// hybrid key.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 
+    /// Whether this key also holds an ML-KEM-768 encapsulation key.
+    pub fn is_hybrid(&self) -> bool {
+        self.1.is_some()
+    }
+
+    /// Reads an X25519 public key block, optionally followed by an ML-KEM-768 block.
     pub fn from_public_pem_bytes(pem: &[u8]) -> Result<Self, CryptoError> {
         let pem = std::str::from_utf8(pem).map_err(|_| CryptoError::InvalidKeyDocument)?;
+        let (pem, ml_kem) = split_pem(pem)?;
         let (label, document) =
             Document::from_pem(pem).map_err(|_| CryptoError::InvalidKeyDocument)?;
         SubjectPublicKeyInfoRef::validate_pem_label(label)
@@ -218,9 +283,14 @@ impl PublicKey {
         let mut key = [0; 32];
         key.copy_from_slice(&bytes[12..]);
         validate_x25519_public_key(&key)?;
-        Ok(Self(key))
+        let ml_kem = ml_kem
+            .map(EncapsulationKey::from_public_key_pem)
+            .transpose()
+            .map_err(|_| CryptoError::InvalidPublicKey)?;
+        Ok(Self(key, ml_kem.map(|key| key.to_bytes().into())))
     }
 
+    /// Writes the X25519 public key block, followed by the ML-KEM-768 block of a hybrid key.
     pub fn to_public_pem_bytes(&self) -> Result<Vec<u8>, CryptoError> {
         let info = SubjectPublicKeyInfoRef {
             algorithm: pkcs8::AlgorithmIdentifierRef {
@@ -230,9 +300,19 @@ impl PublicKey {
             subject_public_key: der::asn1::BitStringRef::from_bytes(&self.0)
                 .map_err(|_| CryptoError::KeyDocumentEncoding)?,
         };
-        info.to_pem(LineEnding::LF)
+        let mut pem = info
+            .to_pem(LineEnding::LF)
             .map(|pem| pem.into_bytes())
-            .map_err(|_| CryptoError::KeyDocumentEncoding)
+            .map_err(|_| CryptoError::KeyDocumentEncoding)?;
+        if let Some(ml_kem) = &self.1 {
+            let key = EncapsulationKey::new(&(*ml_kem).into())
+                .map_err(|_| CryptoError::InvalidPublicKey)?;
+            let block = key
+                .to_public_key_pem(LineEnding::LF)
+                .map_err(|_| CryptoError::KeyDocumentEncoding)?;
+            pem.extend_from_slice(block.as_bytes());
+        }
+        Ok(pem)
     }
 
     pub(crate) fn into_dalek_public_key(self) -> DalekPublicKey {
@@ -260,6 +340,22 @@ pub fn parse_public_pem(pem: &[u8]) -> Result<PublicKey, CryptoError> {
 
 pub fn serialize_public_pem(key: &PublicKey) -> Result<Vec<u8>, CryptoError> {
     key.to_public_pem_bytes()
+}
+
+/// Splits a key document after its first PEM block. Text after that block is the second
+/// block; a single block is returned unchanged, so it parses exactly as before.
+fn split_pem(pem: &str) -> Result<(&str, Option<&str>), CryptoError> {
+    let end = pem
+        .find("-----END ")
+        .ok_or(CryptoError::InvalidKeyDocument)?;
+    let first = pem[end..]
+        .find('\n')
+        .map_or(pem.len(), |line| end + line + 1);
+    let rest = &pem[first..];
+    if rest.trim().is_empty() {
+        return Ok((pem, None));
+    }
+    Ok((&pem[..first], Some(rest)))
 }
 
 pub(crate) fn derive_shared(
@@ -300,6 +396,63 @@ pub(crate) fn grant_wrapping_key(
             key
         }
     }
+}
+
+/// HKDF info prefix of a hybrid grant; the sender and recipient keys and the ML-KEM-768
+/// ciphertext follow.
+const HYBRID_GRANT_INFO: &[u8] = b"pithos 1.1 hybrid recipient grant";
+
+/// Wrapping key of a new grant and, for a hybrid recipient, its fresh ML-KEM-768 ciphertext.
+pub(crate) fn seal_grant_key(
+    version: FormatVersion,
+    sender: &[u8; 32],
+    sender_public: &[u8; 32],
+    recipient: &PublicKey,
+    nonce: &[u8; 12],
+) -> Result<(SharedSecret, Option<MlKemCiphertext>), CryptoError> {
+    let shared = derive_shared(sender, &recipient.0)?;
+    let Some(ml_kem) = &recipient.1 else {
+        let key = grant_wrapping_key(version, shared, sender_public, &recipient.0, nonce);
+        return Ok((key, None));
+    };
+    let ml_kem =
+        EncapsulationKey::new(&(*ml_kem).into()).map_err(|_| CryptoError::InvalidPublicKey)?;
+    let (ciphertext, mut secret) = ml_kem.encapsulate();
+    let kem = SharedSecret(secret.into());
+    secret.zeroize();
+    let ciphertext = Box::new(ciphertext.into());
+    let key = hybrid_wrapping_key(
+        &shared,
+        &kem,
+        sender_public,
+        &recipient.0,
+        &ciphertext,
+        nonce,
+    );
+    Ok((key, Some(ciphertext)))
+}
+
+/// Wrapping key of a hybrid grant: HKDF-SHA256 over the ML-KEM-768 and X25519 secrets, salted
+/// with the grant nonce and bound to both public keys and the ML-KEM-768 ciphertext.
+pub(crate) fn hybrid_wrapping_key(
+    shared: &SharedSecret,
+    kem: &SharedSecret,
+    sender: &[u8; 32],
+    recipient: &[u8; 32],
+    ciphertext: &[u8; ML_KEM_CIPHERTEXT_LEN],
+    nonce: &[u8; 12],
+) -> SharedSecret {
+    let mut secrets = Zeroizing::new([0u8; 64]);
+    secrets[..32].copy_from_slice(&kem.0);
+    secrets[32..].copy_from_slice(&shared.0);
+    let mut key = SharedSecret([0; 32]);
+    Hkdf::<Sha256>::new(Some(&nonce[..]), &secrets[..])
+        .expand_multi_info(
+            &[HYBRID_GRANT_INFO, sender, recipient, ciphertext],
+            &mut key.0,
+        )
+        .expect("32 bytes is a valid HKDF-SHA256 output length");
+    key
 }
 
 /// The nonce stored at the start of a sealed value, needed before its key can be derived.
