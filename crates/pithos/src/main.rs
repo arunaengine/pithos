@@ -167,6 +167,9 @@ enum PithosCommands {
         /// Key file prefix (e.g. sender -> sender.<sec/pub>.pem)
         #[arg(short = 'k', long)]
         prefix: Option<String>,
+        /// Add an ML-KEM-768 key, so grants to this key pair are post-quantum hybrid grants
+        #[arg(long)]
+        post_quantum: bool,
     },
     /// Export a Pithos file into another compatible file format
     Export {
@@ -571,9 +574,17 @@ fn run() -> Result<(), PithosCliError> {
                 }
             }
         }
-        PithosCommands::Keypair { prefix, .. } => {
+        PithosCommands::Keypair {
+            prefix,
+            post_quantum,
+            ..
+        } => {
             let prefix = validate_keypair_prefix(prefix)?;
-            let private_key = generate_private_key();
+            let private_key = if post_quantum {
+                PrivateKey::generate_hybrid()
+            } else {
+                generate_private_key()
+            };
             let public_key = private_key.public_key();
             let private_pem = private_key
                 .to_private_pem_bytes()

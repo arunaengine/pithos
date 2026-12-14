@@ -117,3 +117,57 @@ fn keypair_does_not_follow_an_existing_private_key_symlink() {
     assert_eq!(fs::read(&victim).unwrap(), b"unchanged");
     let _ = fs::remove_dir_all(temporary);
 }
+
+#[test]
+fn post_quantum_keypair_creates_and_reads_a_hybrid_archive() {
+    let temporary = temporary();
+    let keypair = command()
+        .arg("--output")
+        .arg(&temporary)
+        .arg("keypair")
+        .arg("--post-quantum")
+        .arg("--prefix")
+        .arg("hybrid")
+        .output()
+        .unwrap();
+    assert!(keypair.status.success(), "{:?}", keypair.stderr);
+    let private = temporary.join("hybrid.sec.pem");
+    let public = temporary.join("hybrid.pub.pem");
+    let private_pem = fs::read_to_string(&private).unwrap();
+    assert_eq!(private_pem.matches("BEGIN PRIVATE KEY").count(), 2);
+    assert_eq!(
+        fs::read_to_string(&public)
+            .unwrap()
+            .matches("BEGIN PUBLIC KEY")
+            .count(),
+        2
+    );
+
+    let input = temporary.join("input.txt");
+    fs::write(&input, b"hybrid input").unwrap();
+    let archive = temporary.join("hybrid.pith");
+    let create = command()
+        .arg("--secret-key")
+        .arg(&private)
+        .arg("--public-keys")
+        .arg(&public)
+        .arg("--output")
+        .arg(&archive)
+        .arg("create")
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(create.status.success(), "{:?}", create.stderr);
+    let read = command()
+        .arg("--secret-key")
+        .arg(&private)
+        .arg("read")
+        .arg("data")
+        .arg(&archive)
+        .arg("input.txt")
+        .output()
+        .unwrap();
+    assert!(read.status.success(), "{:?}", read.stderr);
+    assert_eq!(read.stdout, b"hybrid input");
+    let _ = fs::remove_dir_all(temporary);
+}
